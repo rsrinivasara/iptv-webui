@@ -3498,8 +3498,24 @@ function setPlayerMode(mode) {
     // encoded-so-far length (e.g. "4 min" of a 2h movie). Fullscreening
     // #player keeps our scrubber on screen and the duration honest.
     const target = el.player;
-    if (target.requestFullscreen) target.requestFullscreen().catch(() => {});
+    // Fall back to fullscreening the <video> itself (losing the custom
+    // overlay) when the whole-player request fails or isn't supported —
+    // covers two real mobile cases: (1) some mobile Chrome builds reject
+    // Element.requestFullscreen() on a non-video element in regular
+    // mobile-site mode while allowing it under "Request desktop site"
+    // (the promise just rejects; our old .catch(()=>{}) silently ate
+    // that, so tapping Fullscreen did nothing), and (2) iOS Safari never
+    // implements requestFullscreen()/webkitRequestFullscreen() on
+    // arbitrary elements at all — only the <video> element supports
+    // fullscreen there, via the older webkitEnterFullscreen() API.
+    const videoFallback = () => {
+      if (el.video.requestFullscreen) el.video.requestFullscreen().catch(() => {});
+      else if (el.video.webkitRequestFullscreen) el.video.webkitRequestFullscreen();
+      else if (el.video.webkitEnterFullscreen) el.video.webkitEnterFullscreen();
+    };
+    if (target.requestFullscreen) target.requestFullscreen().catch(videoFallback);
     else if (target.webkitRequestFullscreen) target.webkitRequestFullscreen();
+    else videoFallback();
     return; // fullscreen doesn't change data-mode; user exits via Esc
   }
   if (!mode) {
