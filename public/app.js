@@ -590,16 +590,47 @@ async function bootstrap() {
 // a huge category doesn't block the server (one giant JSON.stringify) or
 // the tab (thousands of DOM cards built in one synchronous pass). Further
 // pages load as the user scrolls near the bottom of #grid — see
-// setupGridPagingObserver(). pollIndex()'s full-catalog background fetch
-// still completes any category the user only partially scrolled (see the
-// backfill fix in pollIndex below), so sort/search eventually see the
-// full set exactly as before pagination existed.
+// setupGridPagingObserver(). For live, pollIndex()'s full-catalog
+// background fetch still completes any category the user only partially
+// scrolled (see the backfill fix in pollIndex below), so sort/search
+// eventually see the full set exactly as before pagination existed.
+// Movie/series/disk have no such backfill (pollIndex skips the full
+// fetch for those modes) — a partially-scrolled category there stays
+// partial until the user scrolls the rest of the way.
 const CATEGORY_PAGE_SIZE = 200;
 
 async function fetchCategoryPage(mode, catId, offset) {
-  const r = await fetch(`/api/${mode}/streams?category_id=${encodeURIComponent(catId)}&offset=${offset}&limit=${CATEGORY_PAGE_SIZE}`);
+  // PSEUDO.ALL has no real category_id — omitting it makes the server
+  // return a paginated, filtered (including the onboarding category
+  // allow-list — see server.js) slice across every category instead of
+  // one. __all can't collide with a real category_id (always numeric).
+  const catParam = catId === PSEUDO.ALL ? "" : `&category_id=${encodeURIComponent(catId)}`;
+  const r = await fetch(`/api/${mode}/streams?offset=${offset}&limit=${CATEGORY_PAGE_SIZE}${catParam}`);
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json(); // { items, total, hasMore }
+}
+
+// Single-item lookup (~200B, served from the server's in-memory index)
+// and a small-concurrency batch wrapper for resolving a bounded id set
+// (recents/favorites/my-list/deep-links) without needing the full
+// per-mode catalog resident client-side.
+async function fetchSingleItem(mode, id) {
+  try {
+    const r = await fetch(`/api/${mode}/item/${id}`);
+    if (!r.ok) return null; // 404 removed-from-panel, 503 index still building
+    return await r.json();
+  } catch { return null; }
+}
+
+async function resolveIdsToItems(mode, ids) {
+  const uniq = [...new Set(ids)];
+  const CONCURRENCY = 8;
+  const out = [];
+  for (let i = 0; i < uniq.length; i += CONCURRENCY) {
+    const batch = uniq.slice(i, i + CONCURRENCY);
+    out.push(...(await Promise.all(batch.map(id => fetchSingleItem(mode, id)))).filter(Boolean));
+  }
+  return out;
 }
 
 async function loadCategoryStreams(mode, catId) {
@@ -662,36 +693,51 @@ async function pollIndex() {
             toast(`Indexing ${mode}… ${ix.done}/${ix.total}`, 0);
           }
         } else if (!state.modes[mode].indexReady) {
-          const r2 = await fetch(`/api/index/${mode}`);
-          const d = await r2.json();
-          state.modes[mode].streams = d.streams;
-          const groups = new Map();
-          for (const x of d.streams) {
-            const k = String(x.category_id);
-            if (!groups.has(k)) groups.set(k, []);
-            groups.get(k).push(x);
-          }
-          for (const [k, list] of groups) {
-            const existing = state.modes[mode].byCat.get(k);
-            const paging = state.modes[mode].catPaging.get(k);
-            // A category the user opened but only partially scrolled has
-            // some data (existing.length is truthy) but isn't complete —
-            // the plain !existing.length check below would wrongly skip
-            // it forever. Let this full backfill complete it, and mark
-            // paging done so any in-flight loadNextCategoryPage() for the
-            // same category discards its page instead of duplicating items.
-            const partiallyLoaded = !!(paging && paging.hasMore);
-            if (!existing || !existing.length || partiallyLoaded) {
-              state.modes[mode].byCat.set(k, list);
-              if (paging) {
-                state.modes[mode].catPaging.set(k, { offset: list.length, total: list.length, hasMore: false, loading: false });
+          if (mode === "live") {
+            // Live keeps the full-catalog fetch — the channel zapper needs
+            // the complete ORDERED list (channel up/down), and the Guide's
+            // with/without-EPG tab totals need the complete set. Neither
+            // is satisfiable by an on-demand/paginated fetch.
+            const r2 = await fetch(`/api/index/${mode}`);
+            const d = await r2.json();
+            state.modes[mode].streams = d.streams;
+            const groups = new Map();
+            for (const x of d.streams) {
+              const k = String(x.category_id);
+              if (!groups.has(k)) groups.set(k, []);
+              groups.get(k).push(x);
+            }
+            for (const [k, list] of groups) {
+              const existing = state.modes[mode].byCat.get(k);
+              const paging = state.modes[mode].catPaging.get(k);
+              // A category the user opened but only partially scrolled has
+              // some data (existing.length is truthy) but isn't complete —
+              // the plain !existing.length check below would wrongly skip
+              // it forever. Let this full backfill complete it, and mark
+              // paging done so any in-flight loadNextCategoryPage() for the
+              // same category discards its page instead of duplicating items.
+              const partiallyLoaded = !!(paging && paging.hasMore);
+              if (!existing || !existing.length || partiallyLoaded) {
+                state.modes[mode].byCat.set(k, list);
+                if (paging) {
+                  state.modes[mode].catPaging.set(k, { offset: list.length, total: list.length, hasMore: false, loading: false });
+                }
               }
             }
-          }
-          state.modes[mode].indexReady = true;
-          if (mode === state.mode) {
-            refreshView();
-            toast(`${cap(mode)} search ready — ${d.streams.length.toLocaleString()} items`, 2200);
+            state.modes[mode].indexReady = true;
+            if (mode === state.mode) {
+              refreshView();
+              toast(`${cap(mode)} search ready — ${d.streams.length.toLocaleString()} items`, 2200);
+            }
+          } else {
+            // Movie/series/disk: no consumer needs the full resident array
+            // (hero/rails come from /api/home, categories load on demand,
+            // recents/favorites/my-list/deep-links resolve per-id via
+            // /api/{mode}/item/{id}, "All" paginates via /api/{mode}/streams
+            // with no category_id) — so skip the multi-MB download entirely.
+            // ix.total is already known from this same status poll.
+            state.modes[mode].indexReady = true;
+            if (mode === state.mode) toast(`${cap(mode)} ready — ${ix.total.toLocaleString()} items`, 2200);
           }
         }
       }
@@ -913,12 +959,6 @@ function filteredCategories(mode) {
   return state.modes[mode].categories.filter(c => categoryPasses(mode, c));
 }
 
-function filteredStreams(mode, list) {
-  if (!filterIsActive(mode)) return list;
-  const allowedCatIds = new Set(filteredCategories(mode).map(c => String(c.category_id)));
-  return list.filter(s => allowedCatIds.has(String(s.category_id)));
-}
-
 function setMode(mode, opts = {}) {
   state.mode = mode;
   if (!opts.keepQuery) { state.query = ""; el.search.value = ""; if (typeof syncSearchClearVisibility === "function") syncSearchClearVisibility(); }
@@ -968,8 +1008,11 @@ async function fetchHomeRails(mode) {
   }
   // If the user is still on the home view of this mode, re-render
   // so the new server-built rails replace whatever client-side
-  // fallback was up.
-  if (state.view === "home" && state.mode === mode) renderRails();
+  // fallback was up. Also re-render the hero — it now reads
+  // state.home[mode].hero directly and renders nothing until this
+  // resolves (showHome() calls renderHero() synchronously beforehand,
+  // before this fetch has landed).
+  if (state.view === "home" && state.mode === mode) { renderHero(); renderRails(); }
 }
 
 function showGrid() {
@@ -1116,7 +1159,22 @@ async function selectCategory(id, opts = {}) {
   el.search.value = "";
   if (typeof syncSearchClearVisibility === "function") syncSearchClearVisibility();
   showGrid();
-  if (id !== PSEUDO.RECENTS && id !== PSEUDO.FAVS && id !== PSEUDO.MY_LIST && id !== PSEUDO.ALL) {
+  if (id === PSEUDO.RECENTS || id === PSEUDO.FAVS || id === PSEUDO.MY_LIST) {
+    // Membership is user-mutable (a favorite/my-list toggle, a new play
+    // pushing to recents) — unlike a real category, refetch every visit
+    // rather than caching forever in byCat.
+    el.grid.innerHTML = `<div class="empty">Loading…</div>`;
+    const ids = id === PSEUDO.RECENTS ? state.recents[state.mode]
+              : id === PSEUDO.FAVS   ? [...state.favorites[state.mode]]
+              :                        [...state.myList[state.mode]];
+    try {
+      let items = await resolveIdsToItems(state.mode, ids);
+      if (id === PSEUDO.RECENTS) items = items.filter(s => !isHiddenFromRecents(state.mode, s));
+      ms().byCat.set(String(id), items);
+    } catch (e) { toast(`Load failed: ${e.message}`, 4000); }
+  } else {
+    // Real categories AND PSEUDO.ALL (fetchCategoryPage omits category_id
+    // for the latter) both go through the same paginated loader.
     const list = ms().byCat.get(String(id));
     if (!list || !list.length) {
       el.grid.innerHTML = `<div class="empty">Loading…</div>`;
@@ -1247,71 +1305,6 @@ let _heroTimer = null;
 let _heroItems = [];
 let _heroIdx = 0;
 
-// Score an item by quality (rating) with a recency boost from the
-// panel's `added` timestamp. Range roughly 0 to ~10.5 for top tier
-// (high rating + newly added). Items missing rating or added still get
-// a usable score so the pool doesn't go empty.
-function heroScore(item) {
-  const rating = parseFloat(item.rating);
-  const ratingScore = Number.isFinite(rating) && rating > 0 ? Math.min(10, rating) : 4;
-  // `added` is a unix-second timestamp from the panel for movies and
-  // most series. Recency bonus tapers off across a year.
-  const added = Number(item.added);
-  let recencyBonus = 0;
-  if (Number.isFinite(added) && added > 0) {
-    const ageDays = (Date.now() / 1000 - added) / 86400;
-    if (ageDays < 30) recencyBonus = 1.5;
-    else if (ageDays < 90) recencyBonus = 1.0;
-    else if (ageDays < 365) recencyBonus = 0.5;
-  } else {
-    // Fall back to year for items missing `added` (most series).
-    const y = parseInt(item.year, 10);
-    if (Number.isFinite(y)) {
-      const now = new Date().getFullYear();
-      if (now - y <= 1) recencyBonus = 1.2;
-      else if (now - y <= 3) recencyBonus = 0.7;
-      else if (now - y <= 6) recencyBonus = 0.3;
-    }
-  }
-  return ratingScore + recencyBonus;
-}
-
-function buildHeroCandidates() {
-  const mode = state.mode;
-  // Hero is for *discovery*, not resume. Continue-Watching items
-  // were eating every slot for weeks (Kapil Sharma on every reload);
-  // they're explicitly excluded here, the Continue Watching rail
-  // still surfaces them just below. Same change on the server in
-  // /api/home — see the heroPool block in server.js.
-  const adultFree = (s) => s && !isHiddenFromRecents(mode, s);
-  const cwIds = new Set(continueWatchingItems(mode).map(s => s.id));
-
-  const cats = filteredCategories(mode).filter(c => !HIDDEN_FROM_RECENTS.test(c.category_name));
-  const seen = new Set(cwIds);
-  const pool = [];
-  for (const c of cats) {
-    const items = categoryItems(mode, c.category_id, 50);
-    for (const it of items) {
-      if (seen.has(it.id)) continue;
-      if (!adultFree(it)) continue;
-      seen.add(it.id);
-      pool.push(it);
-    }
-  }
-  pool.sort((a, b) => heroScore(b) - heroScore(a));
-  const topRanked = pool.slice(0, 30);
-  shuffleInPlace(topRanked);
-
-  return topRanked.slice(0, 15);
-}
-
-function shuffleInPlace(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-}
-
 function renderHero() {
   // Tear down any previous rotation for the prior mode/state.
   if (_heroTimer) { clearInterval(_heroTimer); _heroTimer = null; }
@@ -1319,7 +1312,16 @@ function renderHero() {
   el.hero.hidden = true;
   if (state.mode === "live") return;
 
-  _heroItems = buildHeroCandidates();
+  // Hero pool comes straight from /api/home's server-computed `hero`
+  // field (see the heroPool block in server.js) — deterministic per-day/
+  // per-profile shuffle, excludes continue-watching + adult content,
+  // kid-safe filtered, capped at 8. Previously rebuilt client-side from
+  // byCat, which needed pollIndex()'s full-catalog backfill to have
+  // breadth across every category; using the server's field removes that
+  // dependency entirely. Renders nothing until fetchHomeRails() resolves
+  // (see its completion callback, which re-calls renderHero()).
+  const serverHero = state.home[state.mode]?.hero;
+  _heroItems = Array.isArray(serverHero) ? serverHero : [];
   if (!_heroItems.length) return;
   _heroIdx = 0;
 
@@ -2652,26 +2654,20 @@ function flatStreams() {
 
 function currentList() {
   const m = ms();
+  // Reachable only via a deep-link/URL-restore edge case (applyPath()'s
+  // `q` token now routes to renderUnifiedSearch()/showSearchAll() instead
+  // — the same path live-typing search already uses — so this never runs
+  // in the normal flow). Left in place rather than deleted: flatStreams()
+  // still resolves to *something* for live (fully populated) even though
+  // it's empty for movie/series/disk post-pagination-migration.
   if (state.query) {
     const q = state.query.toLowerCase();
     return flatStreams().filter(s => s.name.toLowerCase().includes(q)).slice(0, 600);
   }
-  if (m.activeCatId === PSEUDO.RECENTS) {
-    const all = flatStreams();
-    return state.recents[state.mode]
-      .map(id => all.find(s => s.id === id))
-      .filter(Boolean)
-      .filter(s => !isHiddenFromRecents(state.mode, s));
-  }
-  if (m.activeCatId === PSEUDO.FAVS) {
-    return flatStreams().filter(s => state.favorites[state.mode].has(s.id));
-  }
-  if (m.activeCatId === PSEUDO.MY_LIST) {
-    return flatStreams().filter(s => state.myList[state.mode].has(s.id));
-  }
-  if (m.activeCatId === PSEUDO.ALL) {
-    return filteredStreams(state.mode, flatStreams()).slice(0, 600);
-  }
+  // RECENTS/FAVS/MY_LIST/ALL are populated into byCat by selectCategory()
+  // (via resolveIdsToItems() or loadCategoryStreams()) before renderGrid()
+  // runs, so they now fall through to the generic byCat lookup below —
+  // same as any real category.
   // Server-emitted rails that don't map to a real panel category get
   // a `__rail-<slug>` pseudo id. The grid for those just shows the
   // rail's items as-emitted by /api/home — which is already filtered
@@ -2838,15 +2834,16 @@ function setupGridPagingObserver() {
   if (_gridObserver) { _gridObserver.disconnect(); _gridObserver = null; }
   const m = ms();
   const cid = String(m.activeCatId);
-  // Mirror currentList()'s branch ordering — only the plain "browsing a
-  // real category" branch is paginated. Search, Recents, Favorites, My
-  // List, "All", and rail views all read flatStreams()/full unions and
-  // are unaffected by this.
+  // Mirror currentList()'s branch ordering — real categories AND
+  // PSEUDO.ALL (fetchCategoryPage omits category_id for it) both paginate
+  // via byCat/catPaging. Recents/Favorites/My List are small user-curated
+  // sets resolved in one shot by selectCategory() (no catPaging entry, so
+  // the lookup below naturally no-ops for them). Search and rail views
+  // are unaffected.
   const isPlainCategory = !state.query
     && m.activeCatId !== PSEUDO.RECENTS
     && m.activeCatId !== PSEUDO.FAVS
     && m.activeCatId !== PSEUDO.MY_LIST
-    && m.activeCatId !== PSEUDO.ALL
     && !cid.startsWith("__rail-");
   if (!isPlainCategory) return;
   const paging = m.catPaging.get(cid);
@@ -5239,13 +5236,16 @@ async function applyPath() {
       contextApplied = true;
       i += 2;
     } else if (tok === "q" && parts[i + 1]) {
+      // Same flow live-typing search already uses (showSearchAll() +
+      // renderUnifiedSearch(), server-backed via /api/search/all) instead
+      // of the old flatStreams()-based grid render — that branch is dead
+      // for movie/series/disk now that pollIndex() no longer populates
+      // the full catalog.
       state.query = decodeURIComponent(parts[i + 1]);
       el.search.value = state.query;
       if (typeof syncSearchClearVisibility === "function") syncSearchClearVisibility();
-      showGrid();
-      el.gridTitle.textContent = `Search: ${state.query}`;
-      el.grid.classList.toggle("poster", state.mode !== "live");
-      renderGrid();
+      showSearchAll();
+      renderUnifiedSearch(state.query);
       contextApplied = true;
       i += 2;
     } else if (tok === "mylist") {
@@ -5265,13 +5265,12 @@ async function applyPath() {
       const ext = parts[i + 2];
       if (id == null) { i += 2; continue; }
       if (!contextApplied) showHome();
-      let item = ms().streams.find(s => s.id === id);
-      if (!item) {
-        for (const list of ms().byCat.values()) {
-          item = list.find(s => s.id === id);
-          if (item) break;
-        }
-      }
+      // Live's full catalog is still resident (fast synchronous lookup);
+      // movie/series/disk resolve via the single-item endpoint since
+      // pollIndex() no longer downloads their full catalog. This is a
+      // local Express route reading an in-memory Map, not an upstream
+      // panel round-trip, so blocking here is cheap.
+      let item = mode === "live" ? ms().streams.find(s => s.id === id) : await fetchSingleItem(mode, id);
       if (!item) item = { id, name: parts[i + 1].replace(/^\d+-/, "").replace(/-/g, " ") || `Item ${id}`, container: ext };
       // We're auto-resuming a stream from a deep-link URL — usually a
       // hard-refresh of a tab that was already playing. The previous
@@ -5289,7 +5288,11 @@ async function applyPath() {
       const id = untoken(parts[i + 1]);
       if (id == null) { i += 2; continue; }
       if (!contextApplied) showHome();
-      let item = ms().streams.find(s => s.id === id);
+      // mode is always "series" or "movie" here (see the else-if guard
+      // above) — always resolve via the single-item endpoint; openMovie()/
+      // openSeries() immediately re-fetch full detail via /api/{mode}/info
+      // regardless, so this only needs to seed a title/icon stub.
+      let item = await fetchSingleItem(mode, id);
       if (mode === "series") {
         if (!item) item = { id, name: parts[i + 1].replace(/^\d+-/, "").replace(/-/g, " ") || `Series ${id}` };
         openSeries(item);

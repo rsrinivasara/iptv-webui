@@ -6099,7 +6099,23 @@ app.get("/api/:mode(live|movie|series|disk)/streams", async (req, res, next) => 
         ? makeTitleLangFilter(new Set(modeKeys))
         : () => true;
       const isKidBlocked = mode === "live" ? () => false : makeKidsBlocker(activeProfile);
-      const catFiltered = catId ? all.filter(s => s.category_id === catId) : all;
+      // Unscoped calls (no category_id — used for the "All" pseudo-category)
+      // must also apply the onboarding CATEGORY allow-list, not just the
+      // title-keyword block-list above. Mirrors /api/home's allowedCatIds
+      // (homeGroupKeysOf + loadCategoriesFromDiskSync) — without this, "All"
+      // would silently include categories the user excluded during
+      // onboarding. Category-scoped calls (the normal grid path) are
+      // unaffected since the caller already picked a specific category.
+      const allowedCatIds = (!catId && onboarded) ? (() => {
+        const set = new Set();
+        for (const c of loadCategoriesFromDiskSync(mode)) {
+          if (homeGroupKeysOf(c.category_name).some(k => modeKeys.includes(k))) set.add(String(c.category_id));
+        }
+        return set;
+      })() : null;
+      const catFiltered = catId
+        ? all.filter(s => s.category_id === catId)
+        : (allowedCatIds ? all.filter(s => allowedCatIds.has(String(s.category_id))) : all);
       const seenTmdb = new Set();
       const deduped = catFiltered.filter(s => {
         if (!titleLangPasses(s.name)) return false;
