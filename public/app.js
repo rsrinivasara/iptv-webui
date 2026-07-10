@@ -1738,6 +1738,17 @@ const _browseQuickFilter = { movie: new Set(), series: new Set(), disk: new Set(
 // Cached split for the current renderGuide() call so tab clicks don't
 // re-walk the whole catalog.
 let _guideChannels = { with: [], without: [], haveField: false };
+// Guide rows are virtualized: building a DOM node + firing a logo image
+// load for all 8000+ channels synchronously is what actually freezes the
+// tab (the data itself is already fully in memory by the time the Guide
+// has anything to show — see filteredLiveChannels()/pollIndex()). Render
+// GUIDE_PAGE_SIZE rows at a time and extend on scroll via
+// setupGuidePagingObserver(). _guideRenderList/_guideRenderedCount reset
+// together only in renderGuideTabBody() (the sole full-rebuild entry
+// point); appendGuideRowsPage() only ever advances them, never wipes the DOM.
+const GUIDE_PAGE_SIZE = 200;
+let _guideRenderList = [];
+let _guideRenderedCount = 0;
 
 // Genre and language chips offered above the guide rows. Keys match the
 // curated GROUPS array so the same regex patterns drive the chip filter
@@ -1839,9 +1850,13 @@ function renderGuide() {
 
 function scrollGuideToPlaying() {
   if (!state.playing || state.playing.mode !== "live") return;
+  const id = String(state.playing.item.id);
+  // Rows are now paginated (see appendGuideRowsPage) — the playing
+  // channel's row may not exist yet if it's beyond the first page.
+  // Fast-forward the render cursor so it does before we try to scroll.
+  ensureGuideRowRendered(id);
   // Wait one frame so the rows are laid out and have positions.
   requestAnimationFrame(() => {
-    const id = String(state.playing.item.id);
     const row = el.guideRows.querySelector(`.guide-row[data-stream-id="${CSS.escape(id)}"]`);
     if (!row) return;
     // Manual scroll within the guide-scroll container (not page-scroll)
@@ -1852,6 +1867,18 @@ function scrollGuideToPlaying() {
     const target = el.guideScroll.scrollTop + (rowTop - containerTop) - (el.guideScroll.clientHeight / 2) + (row.offsetHeight / 2);
     el.guideScroll.scrollTo({ top: Math.max(0, target), behavior: "instant" });
   });
+}
+
+// Fast-forwards the Guide's render cursor in ONE bulk append (not a loop
+// of GUIDE_PAGE_SIZE-sized calls, which would redundantly re-run
+// setupGuideObserver()/sentinel placement for a value about to be
+// superseded) so a specific channel's row exists in the DOM. No-op if the
+// channel isn't in the current filtered/tab'd view, or is already rendered.
+function ensureGuideRowRendered(id) {
+  if (_guideRenderedCount >= _guideRenderList.length) return;
+  const idx = _guideRenderList.findIndex(ch => String(ch.id) === id);
+  if (idx < 0 || idx < _guideRenderedCount) return;
+  appendGuideRowsPage(idx + 1 - _guideRenderedCount);
 }
 
 function categoryNameForChannel(ch) {
@@ -1982,13 +2009,56 @@ function renderGuideTabBody() {
       ? `No channels match "${state.query}" in this tab.`
       : `No channels in this tab match "${labels}".`;
     el.guideRows.appendChild(empty);
+    _guideRenderList = [];
+    _guideRenderedCount = 0;
     return;
   }
+  _guideRenderList = list;
+  _guideRenderedCount = 0;
+  appendGuideRowsPage();
+}
+
+// Renders the next GUIDE_PAGE_SIZE rows of _guideRenderList and appends
+// them (never wipes existing rows) — the incremental counterpart to
+// renderGuideTabBody()'s full rebuild. `count` lets a caller (see
+// ensureGuideRowRendered) jump ahead by more than one page in a single
+// batch instead of looping.
+function appendGuideRowsPage(count = GUIDE_PAGE_SIZE) {
+  const start = _guideRenderedCount;
+  if (start >= _guideRenderList.length) return;
+  const end = Math.min(start + count, _guideRenderList.length);
+  el.guideRows.querySelector(".guide-sentinel")?.remove();
   const frag = document.createDocumentFragment();
-  for (const ch of list) frag.appendChild(buildGuideRow(ch, { noEpg: _guideTab === "without" }));
+  const newTracks = [];
+  for (let i = start; i < end; i++) {
+    const row = buildGuideRow(_guideRenderList[i], { noEpg: _guideTab === "without" });
+    newTracks.push(row.querySelector(".guide-track"));
+    frag.appendChild(row);
+  }
   el.guideRows.appendChild(frag);
+  _guideRenderedCount = end;
+  for (const track of newTracks) appendNowLineTo(track); // O(page), not O(rendered-so-far)
   setupGuideObserver();
-  for (const track of el.guideRows.querySelectorAll(".guide-track")) appendNowLineTo(track);
+  setupGuidePagingObserver();
+}
+
+// Scroll-triggered continuation of appendGuideRowsPage(). Disconnects and
+// rebuilds per call, mirroring setupGridPagingObserver() — but unlike the
+// grid, the data here is already fully in memory (no network round-trip),
+// so the callback appends directly instead of fetching + re-rendering
+// everything loaded so far.
+let _guidePagingObserver = null;
+function setupGuidePagingObserver() {
+  if (_guidePagingObserver) { _guidePagingObserver.disconnect(); _guidePagingObserver = null; }
+  if (_guideRenderedCount >= _guideRenderList.length) return;
+  const sentinel = document.createElement("div");
+  sentinel.className = "guide-sentinel";
+  sentinel.textContent = "Loading more…";
+  el.guideRows.appendChild(sentinel);
+  _guidePagingObserver = new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) appendGuideRowsPage();
+  }, { root: el.guideScroll, rootMargin: "300px 0px" });
+  _guidePagingObserver.observe(sentinel);
 }
 
 function chipLabel(key) {
@@ -2007,6 +2077,11 @@ function buildGuideRow(ch, { noEpg = false } = {}) {
     + (isPlaying ? " playing" : "");
   row.dataset.streamId = String(ch.id);
   if (noEpg) row.dataset.noEpg = "1";
+  // Logo loads lazily via _guideObserver (see setupGuideObserver) once the
+  // row scrolls into view, same as EPG/probe data — not at build time.
+  // At 8000+ channels, firing new Image() for every row synchronously was
+  // its own separate freeze on top of the row-building cost.
+  if (ch.icon) row.dataset.icon = ch.icon;
 
   const left = document.createElement("div");
   left.className = "guide-channel";
@@ -2018,12 +2093,6 @@ function buildGuideRow(ch, { noEpg = false } = {}) {
     ${offAir}
     ${fav}
   `;
-  if (ch.icon) {
-    const img = new Image();
-    img.referrerPolicy = "no-referrer";
-    img.onload = () => { left.querySelector(".ch-logo").style.backgroundImage = `url("${ch.icon}")`; };
-    img.src = ch.icon;
-  }
   left.title = ch.name;
   left.onclick = () => play("live", ch);
 
@@ -2054,6 +2123,18 @@ function setupGuideObserver() {
         // Queue a codec/liveness probe regardless of EPG state — the
         // off-air marker doesn't depend on schedule data.
         if (!state.channelProbes[id]) probeIds.push(parseInt(id, 10));
+        // Lazy logo swap-in (see buildGuideRow). This observer is
+        // recreated per page-append (appendGuideRowsPage), so an
+        // already-loaded row can be re-observed — guard against
+        // re-fetching its image every time.
+        if (e.target.dataset.icon && !e.target.dataset.iconLoaded) {
+          e.target.dataset.iconLoaded = "1";
+          const logo = e.target.querySelector(".ch-logo");
+          const img = new Image();
+          img.referrerPolicy = "no-referrer";
+          img.onload = () => { if (logo) logo.style.backgroundImage = `url("${e.target.dataset.icon}")`; };
+          img.src = e.target.dataset.icon;
+        }
       }
     }
     if (probeIds.length) scheduleChannelProbe(probeIds);

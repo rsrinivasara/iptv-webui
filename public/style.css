@@ -1518,6 +1518,16 @@ main {
   font-size: 13px;
 }
 
+.guide-sentinel {
+  /* .guide-rows is a column flex with align-items:flex-start, so a plain
+     child shrinks to content width — stretch it to span the row. */
+  align-self: stretch;
+  text-align: center;
+  color: var(--fg-dim);
+  padding: 16px;
+  font-size: 13px;
+}
+
 #player {
   background: #000;
   overflow: hidden;
