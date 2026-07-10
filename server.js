@@ -6072,6 +6072,15 @@ app.get("/api/:mode(live|movie|series|disk)/streams", async (req, res, next) => 
     const mode = req.params.mode;
     const ix = indexes[mode];
     const catId = req.query.category_id ? String(req.query.category_id) : null;
+    // Optional offset/limit — opt-in only. Without `limit` the response
+    // stays a bare array (unchanged), which the Android app's
+    // streamsByCategory() depends on (it deserializes straight to
+    // List<Stream> and would hard-fail on an object response). Large
+    // categories otherwise force one big JSON.stringify that blocks the
+    // event loop for every connected client, not just the requester.
+    const hasPaging = req.query.limit !== undefined;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
 
     // Prefer the in-memory index (already built and persisted). Per-category
     // panel queries can return non-array bodies under load — typically right
@@ -6100,6 +6109,11 @@ app.get("/api/:mode(live|movie|series|disk)/streams", async (req, res, next) => 
         seenTmdb.add(s.tmdb_id);
         return true;
       });
+      if (hasPaging) {
+        const total = deduped.length;
+        const items = deduped.slice(offset, offset + limit);
+        return res.json({ items, total, hasMore: offset + items.length < total });
+      }
       return res.json(deduped);
     }
 
@@ -6107,9 +6121,15 @@ app.get("/api/:mode(live|movie|series|disk)/streams", async (req, res, next) => 
     const v = await xtream(m.list, catId ? { category_id: catId } : {});
     if (!Array.isArray(v)) {
       console.warn(`[streams] panel returned non-array for ${mode} cat=${catId}: ${typeof v}`);
-      return res.json([]);
+      return res.json(hasPaging ? { items: [], total: 0, hasMore: false } : []);
     }
-    res.json(v.map(s => projectStream(mode, s)));
+    const mapped = v.map(s => projectStream(mode, s));
+    if (hasPaging) {
+      const total = mapped.length;
+      const items = mapped.slice(offset, offset + limit);
+      return res.json({ items, total, hasMore: offset + items.length < total });
+    }
+    res.json(mapped);
   } catch (e) { next(e); }
 });
 

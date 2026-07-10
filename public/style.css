@@ -1510,6 +1510,14 @@ main {
   font-size: 14px;
 }
 
+.grid-sentinel {
+  grid-column: 1 / -1;
+  text-align: center;
+  color: var(--fg-dim);
+  padding: 24px 20px;
+  font-size: 13px;
+}
+
 #player {
   background: #000;
   overflow: hidden;

@@ -12,6 +12,7 @@ function emptyModeState() {
     categories: [],
     streams: [],
     byCat: new Map(),
+    catPaging: new Map(), // catId -> { offset, total, hasMore, loading }
     activeCatId: PSEUDO.RECENTS,
     indexReady: false,
   };
@@ -405,6 +406,7 @@ async function switchToPanelHost(host) {
       toast(`Switched. Reloading library…`, 2500);
       for (const m of MODES) {
         state.modes[m].byCat = new Map();
+        state.modes[m].catPaging = new Map();
         state.modes[m].streams = [];
         state.modes[m].indexReady = false;
       }
@@ -584,15 +586,61 @@ async function bootstrap() {
   }
 }
 
+// Category browsing is paginated (CATEGORY_PAGE_SIZE per fetch) so opening
+// a huge category doesn't block the server (one giant JSON.stringify) or
+// the tab (thousands of DOM cards built in one synchronous pass). Further
+// pages load as the user scrolls near the bottom of #grid — see
+// setupGridPagingObserver(). pollIndex()'s full-catalog background fetch
+// still completes any category the user only partially scrolled (see the
+// backfill fix in pollIndex below), so sort/search eventually see the
+// full set exactly as before pagination existed.
+const CATEGORY_PAGE_SIZE = 200;
+
+async function fetchCategoryPage(mode, catId, offset) {
+  const r = await fetch(`/api/${mode}/streams?category_id=${encodeURIComponent(catId)}&offset=${offset}&limit=${CATEGORY_PAGE_SIZE}`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json(); // { items, total, hasMore }
+}
+
 async function loadCategoryStreams(mode, catId) {
   const m = state.modes[mode];
   const key = String(catId);
-  if (m.byCat.has(key)) return m.byCat.get(key);
-  const r = await fetch(`/api/${mode}/streams?category_id=${encodeURIComponent(catId)}`);
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  const list = await r.json();
-  m.byCat.set(key, list);
-  return list;
+  if (m.byCat.has(key) && m.byCat.get(key).length) return m.byCat.get(key);
+  const d = await fetchCategoryPage(mode, catId, 0);
+  m.byCat.set(key, d.items);
+  m.catPaging.set(key, { offset: d.items.length, total: d.total, hasMore: d.hasMore, loading: false });
+  return d.items;
+}
+
+// Scroll-triggered continuation of loadCategoryStreams. Guarded by
+// `loading` (no in-flight dedup infra like AbortController exists in this
+// file, but the IntersectionObserver only fires once per intersection and
+// this flag is enough to prevent a double-trigger). Re-reads catPaging
+// after the await because pollIndex's background full-index fetch can
+// complete this same category while this request is in flight — if so,
+// this page is discarded rather than appended, to avoid duplicating items.
+async function loadNextCategoryPage(mode, catId) {
+  const m = state.modes[mode];
+  const key = String(catId);
+  const paging = m.catPaging.get(key);
+  if (!paging || !paging.hasMore || paging.loading) return false;
+  paging.loading = true;
+  let d;
+  try {
+    d = await fetchCategoryPage(mode, catId, paging.offset);
+  } catch (e) {
+    paging.loading = false;
+    throw e;
+  }
+  const currentPaging = m.catPaging.get(key);
+  if (!currentPaging || currentPaging.hasMore === false) return false;
+  const existing = m.byCat.get(key) || [];
+  m.byCat.set(key, existing.concat(d.items));
+  currentPaging.offset = paging.offset + d.items.length;
+  currentPaging.total = d.total;
+  currentPaging.hasMore = d.hasMore;
+  currentPaging.loading = false;
+  return d.items.length > 0;
 }
 
 async function pollIndex() {
@@ -625,7 +673,20 @@ async function pollIndex() {
           }
           for (const [k, list] of groups) {
             const existing = state.modes[mode].byCat.get(k);
-            if (!existing || !existing.length) state.modes[mode].byCat.set(k, list);
+            const paging = state.modes[mode].catPaging.get(k);
+            // A category the user opened but only partially scrolled has
+            // some data (existing.length is truthy) but isn't complete —
+            // the plain !existing.length check below would wrongly skip
+            // it forever. Let this full backfill complete it, and mark
+            // paging done so any in-flight loadNextCategoryPage() for the
+            // same category discards its page instead of duplicating items.
+            const partiallyLoaded = !!(paging && paging.hasMore);
+            if (!existing || !existing.length || partiallyLoaded) {
+              state.modes[mode].byCat.set(k, list);
+              if (paging) {
+                state.modes[mode].catPaging.set(k, { offset: list.length, total: list.length, hasMore: false, loading: false });
+              }
+            }
           }
           state.modes[mode].indexReady = true;
           if (mode === state.mode) {
@@ -2682,6 +2743,49 @@ function renderGrid() {
   const frag = document.createDocumentFragment();
   for (const s of list) frag.appendChild(channelCard(s, reason ? { reason } : {}));
   el.grid.appendChild(frag);
+  setupGridPagingObserver();
+}
+
+// Infinite-scroll trigger for category browsing. Mirrors
+// setupGuideObserver()'s disconnect-and-rebuild-per-render pattern (rather
+// than the poster observer's self-unobserving singleton) since renderGrid()
+// already does a full innerHTML rebuild every call, so any prior sentinel
+// is already gone — recreating the observer each time needs no extra dedup
+// beyond loadNextCategoryPage()'s own `loading` guard.
+let _gridObserver = null;
+function setupGridPagingObserver() {
+  if (_gridObserver) { _gridObserver.disconnect(); _gridObserver = null; }
+  const m = ms();
+  const cid = String(m.activeCatId);
+  // Mirror currentList()'s branch ordering — only the plain "browsing a
+  // real category" branch is paginated. Search, Recents, Favorites, My
+  // List, "All", and rail views all read flatStreams()/full unions and
+  // are unaffected by this.
+  const isPlainCategory = !state.query
+    && m.activeCatId !== PSEUDO.RECENTS
+    && m.activeCatId !== PSEUDO.FAVS
+    && m.activeCatId !== PSEUDO.MY_LIST
+    && m.activeCatId !== PSEUDO.ALL
+    && !cid.startsWith("__rail-");
+  if (!isPlainCategory) return;
+  const paging = m.catPaging.get(cid);
+  if (!paging || !paging.hasMore) return;
+
+  const sentinel = document.createElement("div");
+  sentinel.className = "grid-sentinel";
+  sentinel.textContent = "Loading more…";
+  el.grid.appendChild(sentinel);
+
+  const mode = state.mode; // capture — don't read state.mode after the await below
+  _gridObserver = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      loadNextCategoryPage(mode, cid).then(() => {
+        if (!el.gridView?.hidden) renderGrid();
+      });
+    }
+  }, { root: el.grid, rootMargin: "300px" });
+  _gridObserver.observe(sentinel);
 }
 
 function channelCard(s, opts = {}) {
@@ -5603,6 +5707,7 @@ el.refresh.onclick = async () => {
     await fetch("/api/refresh", { method: "POST" });
     for (const m of MODES) {
       state.modes[m].byCat = new Map();
+      state.modes[m].catPaging = new Map();
       state.modes[m].streams = [];
       state.modes[m].indexReady = false;
     }
@@ -6115,6 +6220,7 @@ async function savePanelConfig() {
         const d2 = await r2.json();
         for (const m of MODES) {
           state.modes[m].byCat = new Map();
+          state.modes[m].catPaging = new Map();
           state.modes[m].streams = [];
           state.modes[m].indexReady = false;
           state.modes[m].categories = Array.isArray(d2.categories?.[m]) ? d2.categories[m] : [];
