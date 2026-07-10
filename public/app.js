@@ -5353,7 +5353,12 @@ function renderUnifiedFilterBody() {
     chip.innerHTML = `<span>${escapeHtml(g.label)}</span>`;
     chip.onclick = () => {
       const add = !_filterDraft.live.has(g.key);
-      for (const m of MODES) {
+      // _filterDraft only has live/movie/series keys — Disk is a local
+      // library, deliberately excluded from the language/genre onboarding
+      // filter (server-side too: `mode !== "disk" && ...onboarded`).
+      // MODES includes "disk", so iterate _filterDraft's own keys instead
+      // of MODES or this throws on _filterDraft.disk being undefined.
+      for (const m of Object.keys(_filterDraft)) {
         if (add) _filterDraft[m].add(g.key);
         else _filterDraft[m].delete(g.key);
       }
@@ -6345,7 +6350,7 @@ for (const tab of el.filterTabs) {
 }
 el.filterClear.onclick = () => {
   if (!_filterDraft) return;
-  if (_filterUnified) { for (const m of MODES) _filterDraft[m].clear(); renderUnifiedFilterBody(); }
+  if (_filterUnified) { for (const m of Object.keys(_filterDraft)) _filterDraft[m].clear(); renderUnifiedFilterBody(); }
   else { _filterDraft[_filterTab].clear(); renderFilterBody(); }
   updateFilterDoneEnabled();
 };
@@ -6354,7 +6359,7 @@ el.filterAll.onclick = () => {
   if (_filterUnified) {
     const seen = new Set(); const keys = [];
     for (const m of MODES) for (const g of detectGroups(m)) if (!seen.has(g.key)) { seen.add(g.key); keys.push(g.key); }
-    for (const m of MODES) for (const k of keys) _filterDraft[m].add(k);
+    for (const m of Object.keys(_filterDraft)) for (const k of keys) _filterDraft[m].add(k);
     renderUnifiedFilterBody();
   } else {
     for (const g of detectGroups(_filterTab)) _filterDraft[_filterTab].add(g.key);
