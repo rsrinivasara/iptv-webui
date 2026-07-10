@@ -698,6 +698,17 @@ async function pollIndex() {
             // the complete ORDERED list (channel up/down), and the Guide's
             // with/without-EPG tab totals need the complete set. Neither
             // is satisfiable by an on-demand/paginated fetch.
+            //
+            // BUT defer it until the user is actually on Live: this used
+            // to fire unconditionally in the background on every session,
+            // regardless of active tab — downloading + JSON-parsing ~20MB
+            // and building a byCat Map across thousands of channels while
+            // the user was just browsing Movies. On memory-constrained
+            // mobile browsers that background spike was enough to crash
+            // the tab. Leave indexReady false and keep polling (cheap —
+            // just the /api/index/status check above) until state.mode
+            // becomes "live"; the next tick then does the real fetch.
+            if (state.mode !== "live") { pending = true; continue; }
             const r2 = await fetch(`/api/index/${mode}`);
             const d = await r2.json();
             state.modes[mode].streams = d.streams;
