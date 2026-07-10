@@ -2924,27 +2924,18 @@ function channelCard(s, opts = {}) {
   initialsEl.className = "logo-initials";
   initialsEl.textContent = initials(s.name);
   logo.appendChild(initialsEl);
-  // Apply a background-image URL to the .logo, swap initials away.
-  const setLogoImg = (url) => {
-    const img = new Image();
-    img.referrerPolicy = "no-referrer";
-    img.onload = () => {
-      if (img.naturalWidth > 4 && img.naturalHeight > 4) {
-        logo.style.backgroundImage = `url("${url}")`;
-        initialsEl.remove();
-      }
-    };
-    img.src = url;
-  };
-  if (s.icon) setLogoImg(s.icon);
-  // For movies/series, queue a TMDB upgrade once this card scrolls
-  // into view. The IntersectionObserver scopes the lookup so the home
-  // rails don't fire dozens of TMDB calls for off-screen rows.
-  if (cardMode !== "live") {
-    card.dataset.posterId = String(s.id);
-    card.dataset.posterMode = cardMode;
-    observePosterCard(card, logo);
-  }
+  // Icon + poster loading are both fully lazy via the shared
+  // _posterObserver (see getPosterObserver()) — deferred until the card
+  // scrolls near the viewport, not fired at build time. At catalog scale
+  // (paginated grid pages, rails, search results — potentially thousands
+  // of cards across a scroll session) firing new Image() for every card
+  // synchronously at build time was its own freeze, independent of the
+  // grid/Guide pagination fixes: same URL is already known up front, only
+  // the actual network fetch needs to wait for visibility.
+  if (s.icon) card.dataset.icon = s.icon;
+  card.dataset.posterId = String(s.id);
+  card.dataset.posterMode = cardMode;
+  observePosterCard(card, logo);
 
   // Progress bar overlaid on the logo for items with saved playback
   // position. Series surfaces the last-watched episode's progress.
@@ -3376,9 +3367,14 @@ function posterFor(mode, id) {
 }
 
 // One shared IntersectionObserver for all rendered cards. When a card
-// scrolls within 300px of the viewport, fetch its TMDB poster and swap
-// the .logo background to it (only if TMDB returned an actual poster).
-// Cards with `data-poster-id` are observed by `observePosterCard()`.
+// scrolls within 300px of the viewport: (1) lazily load the panel-
+// provided icon stashed on card.dataset.icon (cheap — the URL is already
+// known, only the fetch itself was deferred), then (2) for non-live
+// modes, fetch the TMDB-enriched poster and swap it in as an upgrade if
+// one exists. Cards are observed once via `observePosterCard()` and
+// unobserved here on first intersection — never re-observed, so no
+// re-fetch guard is needed (unlike the Guide's per-page-recreated
+// observer, which does need one).
 let _posterObserver = null;
 function getPosterObserver() {
   if (_posterObserver) return _posterObserver;
@@ -3387,10 +3383,22 @@ function getPosterObserver() {
       if (!e.isIntersecting) continue;
       const card = e.target;
       _posterObserver.unobserve(card);
+      const logo = card.querySelector(".logo");
+      if (!logo) continue;
+      if (card.dataset.icon) {
+        const img = new Image();
+        img.referrerPolicy = "no-referrer";
+        img.onload = () => {
+          if (img.naturalWidth > 4 && img.naturalHeight > 4) {
+            logo.style.backgroundImage = `url("${card.dataset.icon}")`;
+            logo.querySelector(".logo-initials")?.remove();
+          }
+        };
+        img.src = card.dataset.icon;
+      }
       const mode = card.dataset.posterMode;
       const id = card.dataset.posterId;
-      const logo = card.querySelector(".logo");
-      if (!mode || !id || !logo) continue;
+      if (!mode || !id) continue;
       posterFor(mode, id).then((d) => {
         if (!d || !d.poster) return;
         const img = new Image();
