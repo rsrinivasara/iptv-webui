@@ -460,6 +460,15 @@ function hostHashOfSafe(host) {
 }
 migrateToMultiTenant();
 
+// The reseller's CDN proxy IP-bans floods of player_api calls (403 for
+// everything from our IP). panelGuard pauses BACKGROUND panel calls for an
+// hour after a 403 so we stop extending the ban; panelPacer / indexPacer
+// trickle the bulk passes instead of bursting them. See lib/panel-guard.js.
+const { createPanelGuard, createPacer } = require("./lib/panel-guard");
+const panelGuard = createPanelGuard();
+const panelPacer = createPacer(1000); // get_vod_info prewarms (quality + audio)
+const indexPacer = createPacer(250);  // per-category index-build fetches
+
 // Probe a panel host for auth+health. Defaults to the request's
 // account creds (or owner outside a request) so existing callers
 // (boot, periodic refresh, manual host switch) stay one-arg; the
@@ -480,6 +489,7 @@ async function probePanel(host, user, pass) {
       },
       signal: AbortSignal.timeout(15_000),
     });
+    panelGuard.note(host, res.status);
     if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
     const data = await res.json().catch(() => null);
     if (!data?.user_info) return { ok: false, reason: "no user_info" };
@@ -737,6 +747,10 @@ function scheduleTmdbCacheSave() {
 // UHD (3840x2160), 2.4:1 cinema (3840x1600), ultra-wide 4K-class
 // (3940x816), etc. Excludes 1080p HEVC and poster-only entries.
 const QUALITY_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30d re-check
+// Entries where the panel reported no video dimensions (it never
+// ffprobed the file). Cached so prewarms stop re-asking the panel for
+// them on every run; re-checked weekly in case the panel probes later.
+const QUALITY_NODIMS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const qualityCacheFile = path.join(DATA_DIR, "quality-cache.json");
 const qualityCache = (() => {
   try {
@@ -1026,15 +1040,19 @@ function applyQualityDemotion(mode, id, tags) {
 // Verify a single movie's actual resolution from the panel. Returns
 // the cached entry or null on transient panel failure (don't poison
 // the cache on transient errors — try again next prewarm).
-async function verifyQuality4k(movieId, actx = currentAccount()) {
+function isQualityEntryFresh(entry) {
+  if (!entry) return false;
+  const ttl = entry.no_dims ? QUALITY_NODIMS_TTL_MS : QUALITY_CACHE_TTL_MS;
+  return Date.now() - (entry.checked_at || 0) < ttl;
+}
+
+async function verifyQuality4k(movieId, actx = currentAccount(), { background = false } = {}) {
   const key = `movie:${movieId}`;
   const cached = qualityCache[key];
-  if (cached && (Date.now() - (cached.checked_at || 0)) < QUALITY_CACHE_TTL_MS) {
-    return cached;
-  }
+  if (isQualityEntryFresh(cached)) return cached;
   let info;
   try {
-    info = await xtream(MODES.movie.info, { vod_id: movieId }, { actx });
+    info = await xtream(MODES.movie.info, { vod_id: movieId }, { actx, background });
   } catch {
     return null;
   }
@@ -1042,11 +1060,25 @@ async function verifyQuality4k(movieId, actx = currentAccount()) {
   const audio = (info && info.info && info.info.audio) || {};
   const w = Number(video.width) || 0;
   const h = Number(video.height) || 0;
-  // Reject zero-dimension entries — they're "panel didn't ffprobe"
-  // states that'd otherwise demote a possibly-real-4K title because
-  // we can't see the resolution. Re-check on the next prewarm.
-  if (!w && !h) return null;
   const audio_channels = Number(audio.channels) || 0;
+  // Zero-dimension entries are "panel didn't ffprobe" states. is4k:null
+  // so applyQualityDemotion (demotes only on === false) never demotes a
+  // possibly-real-4K title we can't see the resolution of — but still
+  // cache it (short TTL) so every prewarm doesn't re-fetch it.
+  if (!w && !h) {
+    const entry = {
+      w: 0, h: 0,
+      is4k: null,
+      no_dims: true,
+      audio_codec: audio.codec_name || null,
+      audio_channels,
+      audio_layout: audio.channel_layout || null,
+      checked_at: Date.now(),
+    };
+    qualityCache[key] = entry;
+    scheduleQualityCacheSave();
+    return entry;
+  }
   const entry = {
     w, h,
     codec: video.codec_name || null,
@@ -1073,10 +1105,13 @@ async function verifyQuality4k(movieId, actx = currentAccount()) {
 // audio badges as soon as the cache fills, instead of waiting for
 // the user to drill into each detail screen.
 //
-// Conservative concurrency (2) + cap per run (PREWARM_AUDIO_BATCH).
-// Cache entries persist on disk so each batch picks up where the
-// previous left off — full catalog coverage spans multiple boots.
-const AUDIO_PREWARM_CONCURRENCY = 2;
+// Serial + paced (panelPacer, shared with prewarmQualityCache) + cap per
+// run (PREWARM_AUDIO_BATCH). A burst of get_vod_info calls is what got
+// the home IP banned by the reseller's CDN proxy; ~1 call/s is a trickle.
+// Stops as soon as panelGuard pauses the host. Cache entries persist on
+// disk so each batch picks up where the previous left off — full
+// catalog coverage spans multiple boots.
+const AUDIO_PREWARM_CONCURRENCY = 1;
 const AUDIO_PREWARM_BATCH = 1500;
 async function prewarmAudioInfoCache(actx = currentAccount()) {
   const ix = getIndexesFor(actx).movie;
@@ -1091,11 +1126,13 @@ async function prewarmAudioInfoCache(actx = currentAccount()) {
   if (!candidates.length) return;
   const startedAt = Date.now();
   console.log(`[audio] probing ${candidates.length} movies for audio metadata`);
-  let i = 0, probed = 0, surround = 0, failed = 0;
+  let i = 0, probed = 0, surround = 0, failed = 0, paused = false;
   await Promise.all(Array.from({ length: AUDIO_PREWARM_CONCURRENCY }, async () => {
     while (i < candidates.length) {
+      if (panelGuard.isPaused(actx.host)) { paused = true; break; }
       const s = candidates[i++];
-      const v = await verifyQuality4k(s.id, actx).catch(() => null);
+      if (!isQualityEntryFresh(qualityCache[`movie:${s.id}`])) await panelPacer.wait();
+      const v = await verifyQuality4k(s.id, actx, { background: true }).catch(() => null);
       if (!v) { failed++; continue; }
       probed++;
       // Patch the in-memory index entry so /api/home / /api/index pick
@@ -1111,7 +1148,7 @@ async function prewarmAudioInfoCache(actx = currentAccount()) {
       }
     }
   }));
-  console.log(`[audio] probed ${probed} (surround=${surround}, failed=${failed}) in ${((Date.now()-startedAt)/1000).toFixed(1)}s`);
+  console.log(`[audio] probed ${probed} (surround=${surround}, failed=${failed}) in ${((Date.now()-startedAt)/1000).toFixed(1)}s${paused ? " — stopped early, panel paused (403)" : ""}`);
 }
 
 // Background pass that walks every in-memory movie tagged "4k" and
@@ -1120,8 +1157,10 @@ async function prewarmAudioInfoCache(actx = currentAccount()) {
 // /api/index/{mode} emissions reflect the truth without a rebuild.
 // Fires on boot + after each movie buildIndex completes. Skips
 // series (per-episode resolution would need a separate per-season
-// probe) and live (no API-level resolution metadata).
-const QUALITY_PREWARM_CONCURRENCY = 3;
+// probe) and live (no API-level resolution metadata). Serial + paced
+// like prewarmAudioInfoCache (same panelPacer — one ~1 call/s budget;
+// buildIndex runs the audio pass after this one, not alongside it).
+const QUALITY_PREWARM_CONCURRENCY = 1;
 async function prewarmQualityCache(actx = currentAccount()) {
   const ix = getIndexesFor(actx).movie;
   if (!ix?.ready) return;
@@ -1135,10 +1174,13 @@ async function prewarmQualityCache(actx = currentAccount()) {
   let demoted = 0;
   let verified = 0;
   let failed = 0;
+  let paused = false;
   await Promise.all(Array.from({ length: QUALITY_PREWARM_CONCURRENCY }, async () => {
     while (i < candidates.length) {
+      if (panelGuard.isPaused(actx.host)) { paused = true; break; }
       const s = candidates[i++];
-      const v = await verifyQuality4k(s.id, actx).catch(() => null);
+      if (!isQualityEntryFresh(qualityCache[`movie:${s.id}`])) await panelPacer.wait();
+      const v = await verifyQuality4k(s.id, actx, { background: true }).catch(() => null);
       if (!v) { failed++; continue; }
       verified++;
       if (v.is4k === false) {
@@ -1147,7 +1189,7 @@ async function prewarmQualityCache(actx = currentAccount()) {
       }
     }
   }));
-  console.log(`[quality] movie: verified ${verified}, demoted ${demoted}, failed ${failed} in ${((Date.now()-startedAt)/1000).toFixed(1)}s`);
+  console.log(`[quality] movie: verified ${verified}, demoted ${demoted}, failed ${failed} in ${((Date.now()-startedAt)/1000).toFixed(1)}s${paused ? " — stopped early, panel paused (403)" : ""}`);
 }
 
 // In-memory call cache + dedup, mirrors xtream(). 24h TTL — TMDB
@@ -2231,7 +2273,10 @@ async function clearDiskIndexes(actx = currentAccount()) {
 }
 
 async function xtream(action, params = {}, opts = {}) {
-  const { timeout = 90_000, actx = currentAccount() } = opts;
+  // background: bulk/prewarm callers. They fail fast (no network call)
+  // while panelGuard has the host paused after a 403; user-driven calls
+  // always go through, so one of them detects when the ban has lifted.
+  const { timeout = 90_000, actx = currentAccount(), background = false } = opts;
   // Scope the cache + inflight map by accountKey so two accounts (owner
   // and a friend on a different reseller host, or just different panel
   // logins) don't poison each other. Same action+params under different
@@ -2240,6 +2285,9 @@ async function xtream(action, params = {}, opts = {}) {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.t < TTL_MS) return hit.v;
   if (inflight.has(key)) return inflight.get(key);
+  if (background && panelGuard.isPaused(actx.host)) {
+    throw new Error("panel paused (403 cooldown)");
+  }
 
   const qs = new URLSearchParams({
     username: actx.user,
@@ -2257,6 +2305,7 @@ async function xtream(action, params = {}, opts = {}) {
       },
       signal: AbortSignal.timeout(timeout),
     });
+    panelGuard.note(actx.host, res.status);
     if (!res.ok) throw new Error(`Panel ${res.status} for ${action || "auth"}`);
     const v = await res.json();
     // Do not cache auth-rejection bodies — they're transient (panel is
@@ -2495,8 +2544,11 @@ function dataPathFor(actx, kind, mode) {
 async function fetchCategoriesResilient(mode, m, actx) {
   const delaysMs = [2_000, 5_000, 15_000];
   for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+    // Banned (403 cooldown): retrying only extends the ban — go straight
+    // to the disk categories.
+    if (panelGuard.isPaused(actx.host)) break;
     try {
-      const cats = await xtream(m.cats, {}, { actx });
+      const cats = await xtream(m.cats, {}, { actx, background: true });
       if (Array.isArray(cats)) return cats;
       console.warn(`[${mode}] categories: panel returned non-array (${typeof cats})`);
     } catch (e) {
@@ -2562,7 +2614,12 @@ async function buildIndex(mode, actx = currentAccount()) {
       const beforeSize = ix.byId.size;
       let failed = false;
       try {
-        const list = await xtream(m.list, { category_id: c.category_id }, { timeout: 60_000, actx });
+        // Paced so a full rebuild trickles instead of bursting. Once
+        // panelGuard pauses the host (403) the background call throws
+        // without a network hit, so the rest of the build falls straight
+        // through to the snapshot backfill below.
+        if (!panelGuard.isPaused(actx.host)) await indexPacer.wait();
+        const list = await xtream(m.list, { category_id: c.category_id }, { timeout: 60_000, actx, background: true });
         for (const s of list) {
           const p = projectStream(mode, s, actx);
           if (!ix.byId.has(p.id)) ix.byId.set(p.id, p);
@@ -2616,6 +2673,15 @@ async function buildIndex(mode, actx = currentAccount()) {
       ix.ready = true;
       return;
     }
+    // Panel went 403 during the build: the tail of it is snapshot
+    // backfill, not fresh data. Serve it, but don't save — the disk
+    // index keeps its old timestamp so the next boot/refresh retries —
+    // and skip the prewarms (they'd stop on the first item anyway).
+    if (panelGuard.isPaused(actx.host)) {
+      console.warn(`[${mode}] panel paused (403) during build; serving ${newSize} items in memory, not saving`);
+      ix.ready = true;
+      return;
+    }
     ix.ready = true;
     console.log(`[${mode}] index ready: ${ix.byId.size} items in ${Date.now() - t}ms`);
     saveIndexToDisk(mode, actx);
@@ -2629,16 +2695,17 @@ async function buildIndex(mode, actx = currentAccount()) {
       });
     }
     if (mode === "movie") {
-      prewarmQualityCache(actx).catch(e => {
-        console.warn(`[movie] quality prewarm errored: ${e.message}`);
-      });
       // Broader audio-metadata prewarm — walks all movies missing
       // audio data, capped at AUDIO_PREWARM_BATCH per run. Lets the
       // 5.1 / 7.1 badge populate on home rails without forcing the
-      // user to click into every detail.
-      prewarmAudioInfoCache(actx).catch(e => {
-        console.warn(`[movie] audio prewarm errored: ${e.message}`);
-      });
+      // user to click into every detail. Chained AFTER the 4K pass
+      // (same get_vod_info call, same panelPacer budget): run together
+      // they'd both take pacer turns for the same titles, and the audio
+      // pass's candidate filter already skips what the 4K pass cached.
+      prewarmQualityCache(actx)
+        .catch(e => console.warn(`[movie] quality prewarm errored: ${e.message}`))
+        .then(() => prewarmAudioInfoCache(actx))
+        .catch(e => console.warn(`[movie] audio prewarm errored: ${e.message}`));
     }
   } finally {
     ix.running = false;
@@ -3441,7 +3508,7 @@ app.set("trust proxy", true);
 // out (manifested as "deploy failed" on a perfectly healthy recreate).
 app.get("/healthz", (_req, res) => {
   res.set("Cache-Control", "no-store");
-  res.json({ ok: true, sha: process.env.GIT_SHA || "dev" });
+  res.json({ ok: true, sha: process.env.GIT_SHA || "dev", panel: panelGuard.status().paused ? "paused" : "ok" });
 });
 
 // --- signed media routes (no app auth required, validated by HMAC) ---
@@ -10836,7 +10903,18 @@ app.post("/api/probe-channels", express.json({ limit: "32kb" }), (req, res) => {
   res.json({ verdicts, pending: probeQueue.length });
 });
 
+// A full refresh is one probe + every category list across all modes,
+// and it wipes the 24h response cache. Several tabs (or a double click)
+// used to stack these back to back; the cooldown caps it at one per
+// REFRESH_COOLDOWN_MS. The 24h periodic rebuild doesn't go through here.
+const REFRESH_COOLDOWN_MS = 10 * 60 * 1000;
+let lastRefreshAt = 0;
 app.post("/api/refresh", async (_req, res) => {
+  const sinceLast = Date.now() - lastRefreshAt;
+  if (sinceLast < REFRESH_COOLDOWN_MS) {
+    return res.json({ ok: true, throttled: true, retry_after_s: Math.ceil((REFRESH_COOLDOWN_MS - sinceLast) / 1000) });
+  }
+  lastRefreshAt = Date.now();
   const actx = getOwnerAccount();
   const picked = await pickPanel(actx);
   cache.clear();

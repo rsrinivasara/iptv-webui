@@ -6678,24 +6678,32 @@ el.video.addEventListener("loadedmetadata", () => {
   showControls();
 });
 
+// Re-read the library from OUR server (bootstrap + index) — no panel
+// rebuild. The server already rebuilds from the panel every 24h.
+async function reloadLibrary() {
+  for (const m of MODES) {
+    state.modes[m].byCat = new Map();
+    state.modes[m].catPaging = new Map();
+    state.modes[m].streams = [];
+    state.modes[m].indexReady = false;
+  }
+  const r = await fetch("/api/bootstrap");
+  const d = await r.json();
+  state.modes.live.categories   = Array.isArray(d.categories.live)   ? d.categories.live   : [];
+  state.modes.movie.categories  = Array.isArray(d.categories.movie)  ? d.categories.movie  : [];
+  state.modes.series.categories = Array.isArray(d.categories.series) ? d.categories.series : [];
+  refreshView();
+  pollIndex();
+}
+
 el.refresh.onclick = async () => {
   el.refresh.classList.add("spinning");
   toast("Refreshing library from panel…", 3000);
   try {
-    await fetch("/api/refresh", { method: "POST" });
-    for (const m of MODES) {
-      state.modes[m].byCat = new Map();
-      state.modes[m].catPaging = new Map();
-      state.modes[m].streams = [];
-      state.modes[m].indexReady = false;
-    }
-    const r = await fetch("/api/bootstrap");
-    const d = await r.json();
-    state.modes.live.categories   = Array.isArray(d.categories.live)   ? d.categories.live   : [];
-    state.modes.movie.categories  = Array.isArray(d.categories.movie)  ? d.categories.movie  : [];
-    state.modes.series.categories = Array.isArray(d.categories.series) ? d.categories.series : [];
-    refreshView();
-    pollIndex();
+    const rr = await fetch("/api/refresh", { method: "POST" });
+    const rj = await rr.json().catch(() => ({}));
+    if (rj.throttled) toast(`Library was refreshed recently — try again in ${Math.ceil((rj.retry_after_s || 60) / 60)} min`, 4000);
+    await reloadLibrary();
   } catch (e) {
     toast(`Refresh failed: ${e.message}`, 4000);
   } finally {
@@ -6703,7 +6711,11 @@ el.refresh.onclick = async () => {
   }
 };
 
-setInterval(() => { el.refresh.click(); }, 60 * 60 * 1000);
+// Hourly: pick up the server's latest index. Must NOT POST /api/refresh
+// — every open tab used to force a full panel rebuild (and wipe the
+// 24h response cache) each hour, a big part of what got the home IP
+// banned by the panel's CDN proxy.
+setInterval(() => { reloadLibrary().catch(() => {}); }, 60 * 60 * 1000);
 
 el.panelSwitch.onclick = (e) => {
   e.stopPropagation();
