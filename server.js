@@ -1774,31 +1774,7 @@ const EPG_XMLTV_TIMEOUT_MS = 5 * 60 * 1000;   // 5 min — file can be 5–15 MB
 const EPG_XMLTV_STALE_MS   = 24 * 60 * 60 * 1000; // 24h — re-fetch if older
 const EPG_NIGHTLY_HOUR     = 3; // 3 AM local for the daily refresh
 
-function xmltvToMs(str) {
-  if (!str || str.length < 14) return 0;
-  const y  = +str.slice(0, 4);
-  const mo = +str.slice(4, 6) - 1;
-  const d  = +str.slice(6, 8);
-  const h  = +str.slice(8, 10);
-  const mi = +str.slice(10, 12);
-  const s  = +str.slice(12, 14);
-  let ms = Date.UTC(y, mo, d, h, mi, s);
-  const tz = /([+-])(\d{2})(\d{2})\s*$/.exec(str);
-  if (tz) {
-    const sign = tz[1] === "+" ? 1 : -1;
-    ms -= sign * ((+tz[2]) * 60 + (+tz[3])) * 60 * 1000;
-  }
-  return ms;
-}
-function decodeXmlEntities(s) {
-  return String(s)
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&apos;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n));
-}
+const { parseXmltv } = require("./lib/xmltv");
 async function loadEpgIndexFromDisk(actx = currentAccount()) {
   try {
     const raw = await fs.promises.readFile(dataPathFor(actx, "epg"), "utf8");
@@ -1867,34 +1843,15 @@ async function prewarmEpg(actx = currentAccount()) {
   }
   console.log(`[epg] downloaded ${(text.length / 1024 / 1024).toFixed(1)} MB in ${((Date.now() - t0) / 1000).toFixed(1)}s — parsing …`);
 
-  // Single-pass regex scan. XMLTV is well-formed enough that this is
-  // dramatically faster (and dependency-free) vs. a SAX parser.
-  const PROG_RE = /<programme start="([^"]+)" stop="([^"]+)" channel="([^"]+)">([\s\S]*?)<\/programme>/g;
-  const TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/;
-  const DESC_RE  = /<desc[^>]*>([\s\S]*?)<\/desc>/;
-  const next = new Map();
-  let total = 0;
-  let m;
-  while ((m = PROG_RE.exec(text)) !== null) {
-    const startMs = xmltvToMs(m[1]);
-    const stopMs  = xmltvToMs(m[2]);
-    if (!startMs || !stopMs) continue;
-    const channelId = m[3];
-    if (!channelId) continue;
-    const body = m[4];
-    const tM = TITLE_RE.exec(body);
-    const dM = DESC_RE.exec(body);
-    const arr = next.get(channelId) || [];
-    arr.push({
-      start: startMs,
-      stop:  stopMs,
-      title: tM ? decodeXmlEntities(tM[1].trim()) : "",
-      desc:  dM ? decodeXmlEntities(dM[1].trim()) : "",
-    });
-    next.set(channelId, arr);
-    total++;
+  const { byChannel: next, total } = parseXmltv(text);
+  // A 0-programme parse of a real download is a parser/format problem,
+  // not "no EPG". Keep whatever index we had and leave builtAt stale so
+  // the next boot / nightly run retries, instead of saving an empty
+  // index that looks fresh for 24h.
+  if (total === 0) {
+    console.warn(`[epg] parsed 0 programmes from ${(text.length / 1024 / 1024).toFixed(1)} MB — keeping the previous index`);
+    return false;
   }
-  for (const arr of next.values()) arr.sort((a, b) => a.start - b.start);
   if (isOwnerAccount(actx)) {
     epgIndex.clear();
     for (const [k, v] of next) epgIndex.set(k, v);
