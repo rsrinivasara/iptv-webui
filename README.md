@@ -131,10 +131,26 @@ posters are already cached.
 
 ## Deploying
 
-A GitHub Action builds and pushes `ghcr.io/<owner>/iptv-webui:latest`
-AND auto-deploys to the VPS on every push to `main` — pushing to `main`
-*is* the deploy step. Within ~2-3 minutes the new image is live.
-Traefik fronts the container and handles Let's Encrypt automatically.
+Nothing deploys on push. `.github/workflows/deploy.yml` runs only when
+started by hand (Actions tab or `gh workflow run deploy.yml`); it runs
+`npm test` and publishes `ghcr.io/<owner>/iptv-webui`.
+
+To deploy to the Unraid box, build the image there from a committed
+branch and recreate the Compose Manager stack (project `iptv_webui`):
+
+```sh
+BRANCH=main
+SHA=$(git rev-parse $BRANCH)
+git archive $BRANCH | ssh root@<unraid> "
+  rm -rf /mnt/user/appdata/iptv-webui-src && mkdir -p /mnt/user/appdata/iptv-webui-src &&
+  tar -x -C /mnt/user/appdata/iptv-webui-src && cd /mnt/user/appdata/iptv-webui-src &&
+  docker build --build-arg GIT_SHA=$SHA -t iptv-webui:<tag> . &&
+  cd /boot/config/plugins/compose.manager/projects/iptv-webui &&
+  docker compose -p iptv_webui -f docker-compose.yml -f docker-compose.override.yml up -d"
+```
+
+`<tag>` must match `image:` in that project's `docker-compose.yml`.
+`/healthz` reports the deployed `sha`.
 
 ## Android TV companion
 
